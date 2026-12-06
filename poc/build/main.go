@@ -427,14 +427,18 @@ func main() {
 	}
 	if *checkSubscription {
 		data, err := os.ReadFile(*subscriptionPath)
+		var nodes []vlessNode
 		if err == nil {
-			_, _, err = parseSubscription(data)
+			nodes, err = parseSubscription(data)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "routecraft: invalid VLESS subscription")
 			os.Exit(1)
 		}
-		fmt.Println("VLESS subscription contains supported nodes.")
+		fmt.Printf("Supported VLESS subscription nodes (%d):\n", len(nodes))
+		for i, node := range nodes {
+			fmt.Printf("  [%d/%d] %q\n", i+1, len(nodes), node.displayURL)
+		}
 		return
 	}
 	var vpnOutbound map[string]any
@@ -487,27 +491,26 @@ func buildConfig(settingsPath, subscriptionPath, keyPath, dataDir, control, exit
 			p.Rules[i].Outbound = "vpn-sub"
 		}
 	}
-	var nodes []map[string]any
-	var tags []string
+	var nodes []vlessNode
 	var selectedVLESS string
 	if subscriptionPath != "" {
 		sub, err := os.ReadFile(subscriptionPath)
 		if err != nil {
 			return err
 		}
-		nodes, tags, err = parseSubscription(sub)
+		nodes, err = parseSubscription(sub)
 		if err != nil {
 			return err
 		}
-		selectedVLESS = tags[0]
+		selectedVLESS = nodes[0].tag
 		if probeVLESS {
-			selectedVLESS, err = selectVLESSNode(dataDir, upstream.String(), nodes, tags)
+			selectedVLESS, err = selectVLESSNode(dataDir, upstream.String(), nodes)
 			if err != nil {
 				if !omitInitial {
 					return err
 				}
 				fmt.Fprintf(os.Stderr, "VLESS is unavailable: %v. Checking whether the initial policy can continue without it.\n", err)
-				nodes, tags = nil, nil
+				nodes = nil
 			}
 		}
 	}
@@ -575,10 +578,14 @@ func buildConfig(settingsPath, subscriptionPath, keyPath, dataDir, control, exit
 	if err != nil {
 		return err
 	}
-	compiled.Outbounds = append(compiled.Outbounds, nodes...)
 	if vpnOutbound != nil {
 		compiled.Outbounds = append(compiled.Outbounds, vpnOutbound)
 	} else if len(nodes) > 0 {
+		tags := make([]string, 0, len(nodes))
+		for _, node := range nodes {
+			compiled.Outbounds = append(compiled.Outbounds, node.outbound)
+			tags = append(tags, node.tag)
+		}
 		compiled.Outbounds = append(compiled.Outbounds, map[string]any{
 			"type": "selector", "tag": "vpn-sub", "outbounds": tags, "default": selectedVLESS,
 		})
@@ -662,7 +669,13 @@ func omitUnavailable(p *policy.Policy, vless, tailscale, enabled bool) error {
 	return nil
 }
 
-func parseSubscription(payload []byte) ([]map[string]any, []string, error) {
+type vlessNode struct {
+	tag        string
+	outbound   map[string]any
+	displayURL string
+}
+
+func parseSubscription(payload []byte) ([]vlessNode, error) {
 	text := strings.TrimSpace(string(payload))
 	if !strings.Contains(text, "vless://") {
 		encoded := strings.Join(strings.Fields(text), "")
@@ -675,12 +688,11 @@ func parseSubscription(payload []byte) ([]map[string]any, []string, error) {
 			}
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("subscription is not valid base64")
+			return nil, fmt.Errorf("subscription is not valid base64")
 		}
 		text = string(decoded)
 	}
-	var nodes []map[string]any
-	var tags []string
+	var nodes []vlessNode
 	seen := map[string]bool{}
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
@@ -762,11 +774,21 @@ func parseSubscription(payload []byte) ([]map[string]any, []string, error) {
 		if net.ParseIP(u.Hostname()) == nil {
 			node["domain_resolver"] = "local-dns"
 		}
-		nodes = append(nodes, node)
-		tags = append(tags, tag)
+		nodes = append(nodes, vlessNode{tag: tag, outbound: node, displayURL: displayVLESSURL(*u)})
 	}
 	if len(nodes) == 0 {
-		return nil, nil, fmt.Errorf("no supported VLESS nodes in subscription")
+		return nil, fmt.Errorf("no supported VLESS nodes in subscription")
 	}
-	return nodes, tags, nil
+	return nodes, nil
+}
+
+func displayVLESSURL(u url.URL) string {
+	u.User = url.User("...")
+	display := u.String()
+	const width, suffix = 100, 24
+	characters := []rune(display)
+	if len(characters) <= width {
+		return display
+	}
+	return string(characters[:width-suffix-len("...")]) + "..." + string(characters[len(characters)-suffix:])
 }

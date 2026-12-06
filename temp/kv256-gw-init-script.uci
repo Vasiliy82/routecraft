@@ -1,0 +1,22 @@
+uci set system.@system[0].hostname='kv256-gw'
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr='192.168.64.253'
+uci set network.lan.netmask='255.255.255.0'
+uci set network.lan.gateway='192.168.64.254'
+uci -q delete network.lan.dns
+uci add_list network.lan.dns='192.168.64.254'
+uci commit system
+uci commit network
+reboot
+
+
+
+tailscale up --login-server=https://hs1.vasiliy.me:9443 --auth-key="hskey-auth-OCmsR3y-LvnJ-z6QP0iDzfUAZmrayOtwb4GCgpX8rx-q374rKPUkvvysupAzWEuq-Gm5KcBHHtsWZ"
+
+
+Моя подписка на 1 мес
+https://sub.rafvpn.com/oAfhXSqr9p2zUb4D4u8zjS3Bf
+
+
+
+hskey-auth-OCmsR3y-LvnJ-z6QP0iDzfUAZmrayOtwb4GCgpX8rx-q374rKPUkvvysupAzWEuq-Gm5KcBHHtsWZ

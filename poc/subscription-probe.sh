@@ -8,19 +8,17 @@ verbose=0
 if [ -t 2 ] || [ "${ROUTECRAFT_PROBE_PROGRESS:-0}" = 1 ]; then verbose=1; fi
 progress() { if [ "$verbose" -eq 1 ]; then printf '%s\n' "$1" >&2; fi; }
 
-[ "$#" -eq 1 ] || die 'Use subscription.sh for subscription commands.'
-state="$1"
-case "$state" in /*|--validate-url) ;; *) die 'The state directory must be an absolute path.' ;; esac
 http_timeout=15 retries=2 probe_timeout=1 agent=RouteCraft/0.1.0
 command -v jq >/dev/null 2>&1 || die 'jq 1.8 or later is required.'
 jq -ne '"%41" | @urid == "A"' >/dev/null 2>&1 || die 'jq 1.8 or later is required.'
 
 show_nodes() {
     jq -r '
-        .selected as $selected | .nodes | to_entries[] |
+        .selected as $selected | .selection_mode as $mode | .nodes | to_entries[] |
         "\(.key+1) \(.value.protocol) \(.value.status)" +
         (if .value.egress_ip then " ip=" + .value.egress_ip else "" end) +
-        (if .key+1 == $selected then " (first working)" else "" end)
+        (if .value.latency_ms != null then " latency_ms=" + (.value.latency_ms|tostring) else "" end) +
+        (if .key+1 != $selected then "" elif $mode == "fastest" then " (fastest)" else " (first working)" end)
     ' "$1"
 }
 
@@ -43,6 +41,67 @@ origin_of() {
         select($port > 0 and $port <= 65535) | "\($scheme)://\($endpoint[0] | ascii_downcase):\($port)"
     ' 2>/dev/null
 }
+
+resolve_target() {
+    target_kind=$1
+    case "$1" in
+        ipify) target_url='https://api.ipify.org?format=json' ;;
+        youtube) target_url='https://www.youtube.com/generate_204' ;;
+        *) target_kind=custom; target_url=$1 ;;
+    esac
+    target_origin=$(origin_of "$target_url") || die 'Expected ipify, youtube or a valid HTTP(S) probe URL.'
+    target_host=${target_origin#*://}
+    target_host=${target_host%:*}
+    target_host=${target_host#\[}
+    target_host=${target_host%\]}
+}
+
+request_through_proxy() {
+    # Capture body and timing separately. Diagnostics never print the probe URL or body.
+    response_file=$3
+    set -- -q --noproxy '' --proxy "socks5h://127.0.0.1:$1" --fail --silent --max-time "$2"
+    if [ "$target_kind" = ipify ]; then
+        set -- "$@" --max-filesize 1024 --output "$response_file"
+    else
+        set -- "$@" --output /dev/null
+    fi
+    stats=$(LC_ALL=C curl "$@" --globoff --proto '=http,https' \
+        --write-out '%{http_code} %{time_total}' -- "$target_url" 2>/dev/null) || return "$?"
+    case "$stats" in 2[0-9][0-9]\ *) ;; *) return 1 ;; esac
+    if [ "$target_kind" = youtube ] && [ "${stats%% *}" != 204 ]; then return 1; fi
+    latency_us=$(jq -en --arg seconds "${stats#* }" '
+        $seconds | select(split(".") | length == 2 and all(.[];
+            length > 0 and all(explode[]; . >= 48 and . <= 57))) | (tonumber * 1000000 | round)
+    ') || return 1
+    public_ip=
+    if [ "$target_kind" = ipify ]; then
+        public_ip=$(jq -ers '
+            select(length == 1) | .[0].ip | strings |
+            select((split(".") | length == 4 and all(.[];
+                length >= 1 and length <= 3 and all(explode[]; . >= 48 and . <= 57) and
+                (tonumber <= 255))))
+        ' "$response_file" 2>/dev/null) || return 1
+    fi
+}
+
+[ "$#" -gt 0 ] || die 'Use subscription.sh for subscription commands.'
+state=$1
+case "$state" in
+    --validate-probe) [ "$#" -eq 2 ] || exit 1; resolve_target "$2"; exit 0 ;;
+    --live)
+        [ "$#" -eq 5 ] || exit 1
+        resolve_target "$2"
+        request_through_proxy "$3" "$4" "$5/live-body" || exit "$?"
+        jq -n --arg ip "$public_ip" --argjson us "$latency_us" \
+            '{latency_ms:($us/1000)} + (if $ip == "" then {} else {egress_ip:$ip} end)'
+        exit ;;
+    /*|--validate-url) ;;
+    *) die 'The state directory must be an absolute path.' ;;
+esac
+[ "$#" -le 4 ] || die 'Use subscription.sh for subscription commands.'
+selection_mode=${2:-all}
+case "$selection_mode" in all|first|fastest) ;; *) die 'Invalid selection mode.' ;; esac
+resolve_target "${3:-ipify}"
 
 url=$(head -c 8193 | sed 's/\r$//')
 original_origin=$(origin_of "$url") || die 'Expected a valid HTTP or HTTPS subscription URL.'
@@ -404,7 +463,7 @@ case "$http_status" in
 esac
 [ -z "$parse_error" ] || fail_attempt "$parse_error"
 total=$(jq -r 'length' "$work/nodes")
-progress "Received $total nodes. Checking compatibility and HTTPS with DNS through each VPN."
+progress "Received $total nodes. Checking HTTP(S) with DNS through the VPN ($target_kind, mode=$selection_mode)."
 
 bounded() {
     rm -f "$work/timed-out"
@@ -428,15 +487,6 @@ bounded() {
     return "$code"
 }
 
-egress_ip() {
-    jq -ers '
-        select(length == 1) | .[0].ip | strings |
-        select((split(".") | length == 4 and all(.[];
-            length >= 1 and length <= 3 and all(explode[]; . >= 48 and . <= 57) and
-            (tonumber <= 255))))
-    ' "$work/probe-output" 2>/dev/null
-}
-
 probe_https() {
     sing-box run -c "$work/probe.json" </dev/null >"$work/proxy-ready" 2>&1 &
     probe_pid=$!
@@ -454,10 +504,8 @@ probe_https() {
     status=probe_start_failed
     if [ -n "$port" ]; then
         status=probe_failed
-        if curl -q --noproxy '' --proxy "socks5h://127.0.0.1:$port" \
-            --fail --silent --max-time "$probe_timeout" --max-filesize 1024 \
-            'https://api.ipify.org?format=json' >"$work/probe-output" 2>/dev/null; then
-            if public_ip=$(egress_ip); then status=working; fi
+        if request_through_proxy "$port" "$probe_timeout" "$work/probe-output"; then
+            status=working
         else
             if [ "$?" -eq 28 ]; then status=probe_timeout; fi
         fi
@@ -465,14 +513,18 @@ probe_https() {
     stop_probe
 }
 
-jq -c '.[]' "$work/nodes" > "$work/queue"
+jq -c --slurpfile failed "${4:-/dev/null}" '
+    .[] | if .status == "pending" and ($failed|length) == 1 and
+        (.sing_box|del(.tag,.domain_resolver)) == ($failed[0]|del(.tag,.domain_resolver))
+    then .status = "active_probe_failed" else . end
+' "$work/nodes" > "$work/queue"
 : > "$work/checked"
 mkfifo "$work/proxy-ready"
-index=0 selected=0
+index=0 selected=0 fastest_us=1000001
 while IFS= read -r row; do
     index=$((index + 1))
     status=$(printf '%s\n' "$row" | jq -r '.status')
-    public_ip=
+    public_ip= latency_us=
     if [ "$verbose" -eq 1 ]; then
         heading=$(printf '%s\n' "$row" | jq -r '
             def shown_name:
@@ -489,14 +541,19 @@ while IFS= read -r row; do
         if [ "$status" = pending ]; then progress "[$index/$total] $heading"; fi
     fi
     if [ "$status" = pending ]; then
-        printf '%s\n' "$row" | jq '
+        printf '%s\n' "$row" | jq --arg host "$target_host" '
+            (if $host | contains(":") then {ip_cidr:[$host + "/128"]}
+             elif $host | split(".") | length == 4 and all(.[];
+                 length > 0 and all(explode[]; . >= 48 and . <= 57)) then {ip_cidr:[$host + "/32"]}
+             else {domain:[$host]} end) as $destination |
             {log:{level:"info"},
              inbounds:[{type:"mixed",tag:"probe",listen:"127.0.0.1",listen_port:0}],
              dns:{servers:[{type:"local",tag:"local-dns"},
                            {type:"https",tag:"probe-dns",server:"1.1.1.1",detour:"candidate"}]},
              outbounds:[.sing_box],route:{final:"candidate",default_domain_resolver:"local-dns",rules:[
-                {domain:["api.ipify.org"],action:"resolve",server:"probe-dns",strategy:"ipv4_only",disable_cache:true},
-                {domain:["api.ipify.org"],action:"route",outbound:"candidate"},
+                (if $destination.domain then $destination +
+                    {action:"resolve",server:"probe-dns",strategy:"ipv4_only",disable_cache:true} else empty end),
+                ($destination + {action:"route",outbound:"candidate"}),
                 {action:"reject"}
              ]}}
         ' > "$work/probe.json"
@@ -507,25 +564,43 @@ while IFS= read -r row; do
         fi
     fi
     marker=
-    if [ "$status" = working ] && [ "$selected" -eq 0 ]; then
-        selected="$index"
-        marker=' (first working)'
+    if [ "$status" = working ]; then
+        if [ "$selection_mode" = fastest ]; then
+            if [ "$selected" -eq 0 ] || [ "$latency_us" -lt "$fastest_us" ]; then
+                selected=$index
+                fastest_us=$latency_us
+            fi
+        elif [ "$selected" -eq 0 ]; then
+            selected=$index
+            marker=' (first working)'
+        fi
+    else
+        public_ip= latency_us=
     fi
+    latency_ms=
+    if [ -n "$latency_us" ]; then latency_ms=$(jq -n --argjson us "$latency_us" '$us/1000'); fi
     if [ "$verbose" -eq 1 ]; then
-        progress "[$index/$total] $heading: $status${public_ip:+ ip=$public_ip}$marker"
+        progress "[$index/$total] $heading: $status${public_ip:+ ip=$public_ip}${latency_ms:+ latency_ms=$latency_ms}$marker"
     fi
-    printf '%s\n' "$row" | jq -c --arg status "$status" --arg ip "$public_ip" \
-        '.status = $status | if $ip == "" then . else .egress_ip = $ip end' >> "$work/checked"
+    printf '%s\n' "$row" | jq -c --arg status "$status" --arg ip "$public_ip" --arg ms "$latency_ms" '
+        .status = $status | (if $ip == "" then . else .egress_ip = $ip end) |
+        if $ms == "" then . else .latency_ms = ($ms|tonumber) end
+    ' >> "$work/checked"
+    if [ "$selection_mode" = first ] && [ "$selected" -gt 0 ]; then
+        jq -c 'if .status == "pending" then .status = "not_checked" else . end' >> "$work/checked"
+        break
+    fi
 done < "$work/queue"
 jq -s '.' "$work/checked" > "$work/nodes"
 
 printf '%s' "$url" > "$work/url"
 printf '%s' "$agent" > "$work/user-agent"
-jq -n --argjson selected "$selected" --rawfile url "$work/url" --rawfile user_agent "$work/user-agent" \
+jq -n --argjson selected "$selected" --arg mode "$selection_mode" --arg kind "$target_kind" \
+    --rawfile url "$work/url" --rawfile user_agent "$work/user-agent" \
     --slurpfile nodes "$work/nodes" --slurpfile metadata "$work/metadata" \
-    '{url:$url,user_agent:$user_agent,selected:$selected,nodes:$nodes[0],metadata:$metadata[0]}' > "$work/current"
+    '{url:$url,user_agent:$user_agent,selection_mode:$mode,probe:$kind,selected:$selected,nodes:$nodes[0],metadata:$metadata[0]}' > "$work/current"
 if [ "$verbose" -eq 0 ] || { [ -t 2 ] && [ ! -t 1 ]; }; then show_nodes "$work/current"; fi
-[ "$selected" -gt 0 ] || fail_attempt 'No connection completed the VPN HTTPS probe.'
+[ "$selected" -gt 0 ] || fail_attempt 'No connection completed the VPN HTTP(S) probe.'
 save_attempt ''
 publish "$work/current" current.json
 printf 'selected=%s (private result: current.json)\n' "$selected"

@@ -15,12 +15,27 @@ cat > "$work/bin/curl" <<'CURL'
 set -eu
 if [ "$4" = --proxy ]; then
     [ "$5" = 'socks5h://127.0.0.1:12345' ] && [ "$8" = --max-time ] && [ "$9" = 1 ]
-    [ "${12}" = 'https://api.ipify.org?format=json' ]
-    case "$(cat "$POCTEST/current-server")" in
-        unreachable.example) exit 97 ;;
-        no-egress.example) printf '%s\n' '{"ip":"999.1.1.1"}' ;;
-        *) printf '%s\n' '{"ip":"192.0.2.1"}' ;;
+    server=$(cat "$POCTEST/current-server")
+    output=
+    while [ "$#" -gt 1 ]; do
+        if [ "$1" = --output ]; then output=$2; shift; fi
+        shift
+    done
+    printf '%s\n' "$server" >> "$POCTEST/probed"
+    case "$1" in
+        'https://api.ipify.org?format=json') ;;
+        'https://www.youtube.com/generate_204') printf '204 0.200000'; exit ;;
+        'http://custom.example:8080/ready?token=private-fixture')
+            if [ "$server" = first.example ]; then printf '302 0.100000'; else printf '202 0.200000'; fi
+            exit ;;
+        *) exit 1 ;;
     esac
+    case "$server" in
+        unreachable.example) exit 97 ;;
+        no-egress.example) printf '%s\n' '{"ip":"999.1.1.1"}' > "$output" ;;
+        *) printf '%s\n' '{"ip":"192.0.2.1"}' > "$output" ;;
+    esac
+    case "$server" in later.example|trojan.example) printf '200 0.120001' ;; *) printf '200 0.120002' ;; esac
     exit
 fi
 while [ "$#" -gt 0 ]; do
@@ -65,11 +80,12 @@ set -eu
 case "$1" in
     check) [ "$(jq -r '.route.final' "$3")" = candidate ]; exit ;;
     run)
-        jq -e '
+        jq -e --arg host "${PROBE_FIXTURE_HOST:-api.ipify.org}" '
             .inbounds[0].listen == "127.0.0.1" and .inbounds[0].listen_port == 0 and
             .dns.servers[1].detour == "candidate" and
             .route.rules[0].action == "resolve" and .route.rules[0].server == .dns.servers[1].tag and
-            .route.rules[0].domain == ["api.ipify.org"] and .route.rules[1].outbound == "candidate"
+            .route.rules[0].domain == [$host] and .route.rules[1].domain == [$host] and
+            .route.rules[1].outbound == "candidate"
         ' "$3" >/dev/null
         jq -r '.outbounds[0].server' "$3" >"$POCTEST/current-server"
         if grep -qx first.example "$POCTEST/current-server"; then sleep 2; fi
@@ -99,11 +115,11 @@ tuic://$id:pass@tuic.example:443?congestion_control=bbr
 vmess://$vmess
 EOF
 
-probe() { printf '%s\n' https://origin.example/sub | sh "$script" "$work/state"; }
+probe() { printf '%s\n' https://origin.example/sub | sh "$script" "$work/state" "$@"; }
 probe > "$work/run" 2> "$work/progress"
 test ! -s "$work/progress"
 grep -qx 'selected=3 (private result: current.json)' "$work/run"
-grep -qx '3 vless working ip=192.0.2.1 (first working)' "$work/run"
+grep -qx '3 vless working ip=192.0.2.1 latency_ms=120.002 (first working)' "$work/run"
 grep -qx '1 vless probe_failed' "$work/run"
 ! grep -q "$id\|private-fixture-marker" "$work/run"
 jq -e '
@@ -116,6 +132,23 @@ jq -e '
     .metadata.announce == ["Проверка"] and .metadata.routing == ["diagnostic-only"]
 ' "$work/state/current.json" >/dev/null
 jq -e '.headers | contains("private-fixture-marker")' "$work/state/last-attempt.json" >/dev/null
+
+: > "$work/probed"
+probe first > "$work/run"
+test "$(wc -l < "$work/probed")" -eq 3
+jq -e '.selected == 3 and .selection_mode == "first" and (.nodes|length) == 11 and
+    .nodes[3].status == "not_checked" and .nodes[4].status == "unsupported"' "$work/state/current.json" >/dev/null
+probe fastest > "$work/run"
+grep -qx '4 vless working ip=192.0.2.1 latency_ms=120.001 (fastest)' "$work/run"
+jq -e '.selected == 4 and .nodes[3].latency_ms == .nodes[6].latency_ms' "$work/state/current.json" >/dev/null
+jq '.nodes[2].sing_box | .tag="vpn-sub" | .domain_resolver="bootstrap"' "$work/state/current.json" > "$work/failed.json"
+: > "$work/probed"
+probe first ipify "$work/failed.json" > "$work/run"
+test "$(wc -l < "$work/probed")" -eq 3
+jq -e '.selected == 4 and .nodes[2].status == "active_probe_failed"' "$work/state/current.json" >/dev/null
+PROBE_FIXTURE_HOST=www.youtube.com probe first youtube > "$work/run"
+jq -e '.probe == "youtube" and .selected == 1 and .nodes[0].egress_ip == null' "$work/state/current.json" >/dev/null
+
 cp "$work/state/current.json" "$work/kept"
 : > "$work/deny"
 if probe > "$work/error" 2>&1; then
@@ -144,4 +177,10 @@ jq -e '
     .nodes[0].sing_box.tls == {enabled:true} and .nodes[0].sing_box.detour == null and
     .nodes[2].raw.streamSettings.xhttpSettings.extra.anything == true
 ' "$work/state/current.json" >/dev/null
-printf '%s\n' 'subscription-probe: URI and JSON formats, selection, redaction, redirects, HWID, metadata and rollback passed'
+if PROBE_FIXTURE_HOST=custom.example probe first 'http://custom.example:8080/ready?token=private-fixture' > "$work/run" 2>&1; then
+    printf '%s\n' 'Expected redirect response to fail the custom probe.' >&2
+    exit 1
+fi
+grep -qx '1 trojan probe_failed' "$work/run"
+! grep -q 'private-fixture' "$work/run"
+printf '%s\n' 'subscription-probe: parsing, HWID, rollback, first working, fastest and probe targets passed'

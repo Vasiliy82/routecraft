@@ -10,12 +10,30 @@ import (
 
 func TestParseSubscriptionRejectsMalformedUUID(t *testing.T) {
 	invalid := []byte("vless://zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz@example.invalid:443")
-	if _, _, err := parseSubscription(invalid); err == nil {
+	if _, err := parseSubscription(invalid); err == nil {
 		t.Fatal("expected invalid UUID to be rejected")
 	}
 	valid := []byte("vless://00000000-0000-4000-8000-000000000000@example.invalid:443")
-	if nodes, _, err := parseSubscription(valid); err != nil || len(nodes) != 1 {
+	if nodes, err := parseSubscription(valid); err != nil || len(nodes) != 1 {
 		t.Fatalf("valid fixture: %v, %v", nodes, err)
+	}
+}
+
+func TestSubscriptionDisplayURL(t *testing.T) {
+	const credential = "00000000-0000-4000-8000-000000000000:secret"
+	const host = "@example.invalid:443"
+	short := "vless://" + credential + host + "#First"
+	long := "vless://" + credential + host + "?type=ws&path=" + strings.Repeat("padding", 30) + "#Second-ABC123"
+	nodes, err := parseSubscription([]byte(short + "\n" + long + "\n" + short))
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("parseSubscription returned %d nodes, error %v", len(nodes), err)
+	}
+	if got := nodes[0].displayURL; got != "vless://..."+host+"#First" {
+		t.Errorf("short display URL = %q", got)
+	}
+	if got := nodes[1].displayURL; len(got) != 100 || !strings.HasPrefix(got, "vless://..."+host+"?type=ws&path=") ||
+		strings.Count(got, "...") != 2 || !strings.HasSuffix(got, "..."+long[len(long)-24:]) {
+		t.Errorf("long display URL = %q", got)
 	}
 }
 
@@ -147,7 +165,7 @@ func TestBuildDerivesDNSAndPinsSubscriptionNode(t *testing.T) {
 		if err := os.WriteFile(subscription, []byte(nodes), 0600); err != nil {
 			t.Fatal(err)
 		}
-		_, tags, err := parseSubscription([]byte(nodes))
+		parsed, err := parseSubscription([]byte(nodes))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -183,7 +201,7 @@ func TestBuildDerivesDNSAndPinsSubscriptionNode(t *testing.T) {
 			t.Fatal("VLESS domain DNS must use the subscription outbound")
 		}
 		selector := config.Outbounds[len(config.Outbounds)-1]
-		if selector["tag"] != "vpn-sub" || selector["type"] != "selector" || selector["default"] != tags[0] {
+		if selector["tag"] != "vpn-sub" || selector["type"] != "selector" || selector["default"] != parsed[0].tag {
 			t.Fatalf("subscription node is not pinned: %v", selector)
 		}
 		if !strings.Contains(string(data), `"tag": "routecraft-dns"`) ||

@@ -8,7 +8,13 @@ Usage: subscription.sh set url URL
        subscription.sh set url --stdin
        subscription.sh set hwid ID
        subscription.sh get url|hwid|selected
-       subscription.sh check|update
+       subscription.sh check [--first-working | --fastest] [--probe ipify|youtube|URL]
+       subscription.sh update [--keep-working] [--first-working | --fastest] [--probe ipify|youtube|URL]
+
+  --keep-working  Check the active VPN first. Download the subscription only on failure.
+  --first-working Stop probing at the first working node.
+  --fastest       Check all candidates and choose the shortest successful request.
+  --probe TARGET  Test ipify (default), YouTube or a supplied HTTP(S) URL.
 EOF
 }
 
@@ -84,20 +90,38 @@ wait_for_service() {
     return 1
 }
 
+lock_active() {
+    mkdir "$lock" 2>/dev/null || die 'Another RouteCraft update is running, or its lock needs inspection.'
+    owns_lock=1
+    printf '%s\n' "$$" >"$lock/owner"
+    work=$(mktemp -d "$dir/.subscription-apply.XXXXXX")
+}
+
+test_listener_port() {
+    [ -f "$active" ] && [ ! -L "$active" ] || return 1
+    jq -er '
+        select(any(.route.rules[]; .outbound == "vpn-sub" and
+            ((.inbound // []) | if type == "string" then . == "test-vless" else index("test-vless") != null end))) |
+        [.inbounds[] | select(.tag == "test-vless" and .type == "mixed" and .listen == "127.0.0.1") | .listen_port] |
+        select(length == 1) | .[0] | select(type == "number" and . >= 1 and . <= 65535 and . == floor)
+    ' "$active" 2>/dev/null
+}
+
+probe_live() {
+    "$service" status 8>&- >/dev/null 2>&1 &&
+        live_result=$(sh "$engine" --live "$target" "$port" "$1" "$work")
+}
+
+print_live() {
+    printf '%s' "$live_result" | jq -r --arg message "$1" '
+        $message + (if .egress_ip then " Live IP: " + .egress_ip
+                    else " Latency: " + (.latency_ms|tostring) + " ms" end)
+    '
+}
+
 verify_egress() {
     for attempt in 1 2 3 4 5 6; do
-        if "$service" status 8>&- >/dev/null 2>&1 &&
-            curl -q --noproxy '' --proxy "socks5h://127.0.0.1:$port" \
-                --fail --silent --max-time 5 --max-filesize 1024 \
-                'https://api.ipify.org?format=json' >"$work/live.json" 2>/dev/null &&
-            live_ip=$(jq -ers '
-                select(length == 1) | .[0].ip | strings |
-                select((split(".") | length == 4 and all(.[];
-                    length >= 1 and length <= 3 and all(explode[]; . >= 48 and . <= 57) and
-                    (tonumber <= 255))))
-            ' "$work/live.json" 2>/dev/null); then
-            return 0
-        fi
+        if probe_live 5; then return 0; fi
         sleep 1
     done
     return 1
@@ -138,28 +162,57 @@ case "$1" in
         [ -s "$file" ] || die 'No saved value.'
         cat "$file"
         exit 0 ;;
-    check|update) [ "$#" -eq 1 ] || die 'Unexpected argument.' ;;
+    check|update) operation=$1; shift ;;
     *) usage >&2; exit 1 ;;
 esac
 
+keep_working=0 selection_mode=all target=ipify failed_outbound=/dev/null
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --keep-working)
+            [ "$operation" = update ] || die '--keep-working requires update.'
+            keep_working=1 ;;
+        --first-working|--fastest)
+            [ "$selection_mode" = all ] || die 'Use only one of --first-working and --fastest.'
+            case "$1" in --first-working) selection_mode=first ;; --fastest) selection_mode=fastest ;; esac ;;
+        --probe)
+            [ "$#" -ge 2 ] || die '--probe requires ipify, youtube or a URL.'
+            target=$2; shift ;;
+        *) die 'Unexpected argument. See subscription.sh --help.' ;;
+    esac
+    shift
+done
+sh "$engine" --validate-probe "$target"
+if [ "$keep_working" -eq 1 ]; then
+    lock_active
+    progress 'Checking the active VPN outbound…'
+    if port=$(test_listener_port) && probe_live 1; then
+        print_live 'Active VPN outbound is working. Subscription download skipped.'
+        exit 0
+    fi
+    progress 'Active VPN probe failed. Looking for a working subscription node…'
+    if [ -f "$active" ] && [ ! -L "$active" ]; then
+        jq -c '.outbounds[] | select(.tag == "vpn-sub" and .type != "selector")' \
+            "$active" >"$work/failed-outbound.json" 2>/dev/null || : >"$work/failed-outbound.json"
+    fi
+    if [ -s "$work/failed-outbound.json" ]; then failed_outbound="$work/failed-outbound.json"; fi
+fi
+
 [ -s "$url_file" ] || die 'Set the subscription URL first.'
-sh "$engine" "$probe" <"$url_file"
-if [ "$1" = check ]; then
+sh "$engine" "$probe" "$selection_mode" "$target" "$failed_outbound" <"$url_file"
+if [ "$operation" = check ]; then
     progress 'Check complete. Use update to apply the selected node.'
     exit 0
 fi
 
 progress 'Comparing the selected node with the active sing-box configuration…'
-mkdir "$lock" 2>/dev/null || die 'Another RouteCraft update is running, or its lock needs inspection.'
-owns_lock=1
-printf '%s\n' "$$" >"$lock/owner"
+[ "$owns_lock" -eq 1 ] || lock_active
 [ -f "$active" ] && [ ! -L "$active" ] || die 'Active sing-box configuration is missing.'
 [ -x "$service" ] || die 'RouteCraft service is missing.'
-work=$(mktemp -d "$dir/.subscription-apply.XXXXXX")
 
 jq -e '.selected as $n | select($n > 0) |
     .nodes[$n-1] | select(.status == "working" and (.sing_box | type) == "object") |
-    {protocol,name,uri,egress_ip,sing_box}
+    {protocol,name,uri,egress_ip,latency_ms,sing_box}
 ' "$probe/current.json" >"$work/selected.json" 2>/dev/null || die 'Invalid selected subscription node.'
 
 jq -e '
@@ -192,12 +245,7 @@ if jq -es 'length == 2 and .[0] == .[1]' "$active" "$work/candidate.json" >/dev/
     exit 0
 fi
 
-port=$(jq -er '
-    select(any(.route.rules[]; .outbound == "vpn-sub" and
-        ((.inbound // []) | if type == "string" then . == "test-vless" else index("test-vless") != null end))) |
-    [.inbounds[] | select(.tag == "test-vless" and .type == "mixed" and .listen == "127.0.0.1") | .listen_port] |
-    select(length == 1) | .[0] | select(type == "number" and . >= 1 and . <= 65535 and . == floor)
-' "$active" 2>/dev/null) || die 'The active configuration has no RouteCraft loopback VPN test listener.'
+port=$(test_listener_port) || die 'The active configuration has no RouteCraft loopback VPN test listener.'
 "$service" status 8>&- >/dev/null 2>&1 || die 'RouteCraft service is stopped.'
 progress 'Validating the replacement sing-box configuration…'
 sing-box check -c "$work/candidate.json" >"$work/check.log" 2>&1 || die 'sing-box rejected the replacement configuration.'
@@ -207,8 +255,8 @@ rollback=1
 mv -f "$work/candidate.json" "$active"
 progress 'Restarting RouteCraft with the new VPN outbound…'
 "$service" restart 8>&- >"$work/restart.log" 2>&1 || die 'RouteCraft restart failed.'
-progress 'Checking HTTPS through the restarted service…'
-verify_egress || die 'Live HTTPS probe through the restarted VPN outbound failed.'
+progress 'Checking HTTP(S) through the restarted service…'
+verify_egress || die 'Live HTTP(S) probe through the restarted VPN outbound failed.'
 save "$work/selected.json" "$state/selected.json"
 rollback=0
-printf 'VPN outbound updated. Live IP: %s\n' "$live_ip"
+print_live 'VPN outbound updated.'
